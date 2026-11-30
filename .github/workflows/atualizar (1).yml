@@ -1,0 +1,97 @@
+name: Atualizar pedidos ML e publicar
+
+on:
+  schedule:
+    - cron: "3-58/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      codigo:
+        description: "Código de autorização do ML (só na primeira vez ou se o token quebrar)"
+        required: false
+        default: ""
+  push:
+    branches: [main]
+    paths:
+      - index.html
+      - buscar-pedidos-ml.mjs
+      - .github/workflows/atualizar.yml
+      - data/manuais.enc.json
+
+permissions:
+  contents: write   # precisa gravar o refresh_token novo no repositório
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false   # nunca cancelar no meio: o token novo precisa ser guardado
+
+jobs:
+  publicar:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - name: Buscar pedidos no Mercado Livre e criptografar
+        env:
+          ML_APP_ID: ${{ secrets.ML_APP_ID }}
+          ML_CLIENT_SECRET: ${{ secrets.ML_CLIENT_SECRET }}
+          ML_REDIRECT_URI: ${{ secrets.ML_REDIRECT_URI }}
+          ML_CODE: ${{ inputs.codigo }}
+          SITE_PASSWORD: ${{ secrets.SITE_PASSWORD }}
+        run: node buscar-pedidos-ml.mjs
+
+      # Roda mesmo se o passo acima falhar depois de renovar: o refresh_token antigo já não vale.
+      - name: Guardar o token novo
+        if: always() && hashFiles('segredos/ml-token.enc.json') != ''
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add segredos/ml-token.enc.json
+          if ! git diff --cached --quiet; then
+            git commit -m "Atualiza token do Mercado Livre [skip ci]"
+            git pull --rebase origin main
+            git push origin HEAD:main
+          fi
+
+      - name: Montar o site
+        run: |
+          mkdir -p site
+          cp index.html site/
+          cp -r data site/
+          for f in manifest.json pwa-register.js sw.js; do
+            if [ -f "$f" ]; then cp "$f" site/; fi
+          done
+          if [ -d icons ]; then cp -r icons site/; fi
+          N=$(git rev-list --count HEAD -- index.html)
+          T=$(git log -1 --format=%cI -- index.html)
+          printf '{"n":%s,"hora":"%s"}\n' "$N" "$T" > site/versao.json
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+
+      - name: Publicar no GitHub Pages
+        id: deploy
+        uses: actions/deploy-pages@v4
+        continue-on-error: true
+
+      - name: Aguardar antes de tentar de novo
+        if: steps.deploy.outcome == 'failure'
+        run: sleep 30
+
+      - name: Publicar no GitHub Pages (2ª tentativa)
+        if: steps.deploy.outcome == 'failure'
+        uses: actions/deploy-pages@v4
